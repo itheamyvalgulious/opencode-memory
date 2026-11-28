@@ -1,34 +1,17 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { applyRerankOrder, clearRerankCacheForTests, rerankCandidates, type RerankOptions } from "../src/rerank.ts"
-import { SESSION_TOOLS_DENY_ALL } from "../src/config.ts"
 import type { RankedMemory } from "../src/core.ts"
 
-// Deterministic fake of the OpenCode client surface used by the reranker.
+// Deterministic fake of the v2 `ctx.generate.text` surface used by the
+// reranker: one prompt in, one text out. No tools, no session, no history.
 type Script = { answer: string; delayMs?: number } | { fail: Error }
 
-function fakeClient(script: Script, captured: { prompts: string[]; tools: unknown[]; created: string[]; deleted: string[] }) {
-  return {
-    session: {
-      create: async ({ body }: any) => {
-        captured.created.push(body.title)
-        return { data: { id: "child-1" } }
-      },
-      promptAsync: async ({ body }: any) => {
-        captured.tools.push(body.tools)
-        captured.prompts.push(body.parts[0].text)
-        if ("fail" in script) throw script.fail
-      },
-      messages: async () => {
-        if ("delayMs" in script && script.delayMs) await new Promise((r) => setTimeout(r, script.delayMs!))
-        const text = "answer" in script ? script.answer : ""
-        return {
-          data: [{ info: { role: "assistant", time: { completed: Date.now() - 1 } }, parts: [{ type: "text", text }] }],
-        }
-      },
-      delete: async ({ path }: any) => {
-        captured.deleted.push(path.id)
-      },
-    },
+function fakeGenerate(script: Script, captured: { prompts: string[] }) {
+  return async ({ prompt }: { prompt: string }) => {
+    captured.prompts.push(prompt)
+    if ("fail" in script) throw script.fail
+    if ("delayMs" in script && script.delayMs) await new Promise((r) => setTimeout(r, script.delayMs!))
+    return { text: "answer" in script ? script.answer : "" }
   }
 }
 
@@ -64,88 +47,76 @@ const opts = (over: Partial<RerankOptions> = {}): RerankOptions => ({
 
 afterEach(() => clearRerankCacheForTests())
 
-describe("reranker mechanism (fake client)", () => {
+describe("reranker mechanism (fake generate.text)", () => {
   const candidates = [cand("a", "alpha fact"), cand("b", "beta fact"), cand("c", "gamma fact")]
 
   test("a valid order reorders candidates", async () => {
-    const cap = { prompts: [] as string[], tools: [] as unknown[], created: [] as string[], deleted: [] as string[] }
-    const out = await rerankCandidates(fakeClient({ answer: '{"order":[2,0,1]}' }, cap), "s1", "query?", candidates, opts())
+    const cap = { prompts: [] as string[] }
+    const out = await rerankCandidates(fakeGenerate({ answer: '{"order":[2,0,1]}' }, cap), "s1", "query?", candidates, opts())
     expect(out.map((r) => r.entry.id)).toEqual(["c", "a", "b"])
   })
 
   test("explicit abstention returns EMPTY (nothing surfaces beyond the core slot)", async () => {
-    const cap = { prompts: [] as string[], tools: [] as unknown[], created: [] as string[], deleted: [] as string[] }
-    const out = await rerankCandidates(fakeClient({ answer: '{"order":[]}' }, cap), "s1", "query?", candidates, opts())
+    const cap = { prompts: [] as string[] }
+    const out = await rerankCandidates(fakeGenerate({ answer: '{"order":[]}' }, cap), "s1", "query?", candidates, opts())
     expect(out).toEqual([])
   })
 
   test("unparseable output falls back to the deterministic lexical order", async () => {
-    const cap = { prompts: [] as string[], tools: [] as unknown[], created: [] as string[], deleted: [] as string[] }
-    const out = await rerankCandidates(fakeClient({ answer: "sorry, I cannot help with that" }, cap), "s1", "query?", candidates, opts())
+    const cap = { prompts: [] as string[] }
+    const out = await rerankCandidates(fakeGenerate({ answer: "sorry, I cannot help with that" }, cap), "s1", "query?", candidates, opts())
     expect(out.map((r) => r.entry.id)).toEqual(["a", "b", "c"])
   })
 
-  test("timeout falls back to the lexical order and the child session is cleaned up", async () => {
-    const cap = { prompts: [] as string[], tools: [] as unknown[], created: [] as string[], deleted: [] as string[] }
-    const cleanuped: string[] = []
+  test("timeout falls back to the lexical order", async () => {
+    const cap = { prompts: [] as string[] }
     const out = await rerankCandidates(
-      fakeClient({ answer: '{"order":[1]}', delayMs: 400 }, cap),
+      fakeGenerate({ answer: '{"order":[1]}', delayMs: 400 }, cap),
       "s1",
       "query?",
       candidates,
       opts({ timeoutMs: 40 }),
-      async (id) => {
-        cleanuped.push(id)
-      },
     )
     expect(out.map((r) => r.entry.id)).toEqual(["a", "b", "c"])
-    expect(cleanuped).toEqual(["child-1"])
-    await Bun.sleep(450)
-    expect(cleanuped).toEqual(["child-1"])
   })
 
-  test("client errors fall back to the lexical order (never throw to the caller)", async () => {
-    const cap = { prompts: [] as string[], tools: [] as unknown[], created: [] as string[], deleted: [] as string[] }
-    const out = await rerankCandidates(fakeClient({ fail: new Error("boom") }, cap), "s1", "query?", candidates, opts())
+  test("generate errors fall back to the lexical order (never throw to the caller)", async () => {
+    const cap = { prompts: [] as string[] }
+    const out = await rerankCandidates(fakeGenerate({ fail: new Error("boom") }, cap), "s1", "query?", candidates, opts())
     expect(out.map((r) => r.entry.id)).toEqual(["a", "b", "c"])
   })
 
-  test("every promptAsync carries the allow-none tool payload ({ '*': false })", async () => {
-    const cap = { prompts: [] as string[], tools: [] as unknown[], created: [] as string[], deleted: [] as string[] }
-    await rerankCandidates(fakeClient({ answer: '{"order":[]}' }, cap), "s1", "query?", candidates, opts())
-    expect(cap.tools.length).toBeGreaterThan(0)
-    for (const t of cap.tools) expect(t).toEqual(SESSION_TOOLS_DENY_ALL)
+  test("the call is prompt-only: a single prompt carrying the question and candidates", async () => {
+    const cap = { prompts: [] as string[] }
+    await rerankCandidates(fakeGenerate({ answer: '{"order":[]}' }, cap), "s1", "why bun?", candidates, opts())
+    expect(cap.prompts).toHaveLength(1)
+    expect(cap.prompts[0]).toContain("why bun?")
+    expect(cap.prompts[0]).toContain("alpha fact")
   })
 
   test("local-only candidates are filtered out of the prompt (defense in depth)", async () => {
-    const cap = { prompts: [] as string[], tools: [] as unknown[], created: [] as string[], deleted: [] as string[] }
+    const cap = { prompts: [] as string[] }
     const mixed = [
       cand("pub1", "public fact one"),
       cand("sec", "the user's API token is abc123", "local-only"),
       cand("pub2", "public fact two"),
     ]
-    await rerankCandidates(fakeClient({ answer: '{"order":[0]}' }, cap), "s1", "query?", mixed, opts())
+    await rerankCandidates(fakeGenerate({ answer: '{"order":[0]}' }, cap), "s1", "query?", mixed, opts())
     expect(cap.prompts[0]).toContain("public fact")
     expect(cap.prompts[0]).not.toContain("abc123")
     // the secret candidate never enters the ranking either
-    const res = await rerankCandidates(fakeClient({ answer: '{"order":[]}' }, cap), "s2", "query?", mixed, opts({ cacheMs: 0 }))
+    const res = await rerankCandidates(fakeGenerate({ answer: '{"order":[]}' }, cap), "s2", "query?", mixed, opts({ cacheMs: 0 }))
     expect(res.map((r) => r.entry.id)).toEqual([])
   })
 
   test("results are cached per query within the cache window", async () => {
     let calls = 0
-    const client = {
-      session: {
-        create: async () => ({ data: { id: `child-${++calls}` } }),
-        promptAsync: async () => {},
-        messages: async () => ({
-          data: [{ info: { role: "assistant", time: { completed: Date.now() - 1 } }, parts: [{ type: "text", text: '{"order":[1,0]}' }] }],
-        }),
-        delete: async () => {},
-      },
+    const generate = async () => {
+      calls += 1
+      return { text: '{"order":[1,0]}' }
     }
-    await rerankCandidates(client, "s1", "same query", candidates, opts())
-    const second = await rerankCandidates(client, "s1", "same query", candidates, opts())
+    await rerankCandidates(generate, "s1", "same query", candidates, opts())
+    const second = await rerankCandidates(generate, "s1", "same query", candidates, opts())
     expect(calls).toBe(1)
     expect(second.map((r) => r.entry.id)).toEqual(["b", "a", "c"])
   })

@@ -29,8 +29,8 @@ WRITE → DREAM → SURFACE lifecycle:
   model-visible path (see [Privacy](#privacy) for the exact threat model)
 - Global and project-scoped memories with enforced per-directory isolation,
   cross-language semantic deduplication
-- Headless child-session consolidation running with **zero tools**
-  (allow-none), orphan GC and crash recovery
+- Headless consolidation via `ctx.generate.text` — pure LLM calls with
+  **zero tools and zero history**, no persistent child sessions
 
 ## Project scope semantics
 
@@ -63,29 +63,31 @@ or `opencode.jsonc`):
 {
   "$schema": "https://opencode.ai/config.json",
   "plugin": [
-    "@cioffi_ai/opencode-memory"
+    "github:itheamyvalgulious/opencode-memory"
   ]
 }
 ```
 
-OpenCode installs npm plugins automatically via Bun on startup and caches them
-in `~/.cache/opencode/node_modules/`. Restart OpenCode after adding the entry.
+For a local checkout (useful for development, or when you have the repo on
+disk):
 
-### Optional: `/memory` command
-
-The npm package does not copy `commands/memory.md` into your user directory
-(plugin package installs do not run lifecycle scripts). To enable the `/memory`
-command, copy it manually from this repository:
-
-```bash
-mkdir -p ~/.config/opencode/commands
-
-curl -o ~/.config/opencode/commands/memory.md \
-  https://raw.githubusercontent.com/cioffiAI/opencode-memory/main/commands/memory.md
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugin": [
+    "/dat/projects/opencode-plugins/opencode-memory"
+  ]
+}
 ```
 
-The plugin works without `/memory`: the tools are registered directly by the
-plugin, and the automatic DREAM cycle runs regardless.
+Restart OpenCode after adding the entry.
+
+### `/memory` command
+
+The `/memory` slash command is registered automatically by the plugin (via
+`ctx.command.transform`). No manual file copy is needed. For a local checkout,
+the `commands/memory.md` file in the repo root is not used by the plugin and is
+kept only for reference.
 
 ## Tools
 
@@ -148,8 +150,17 @@ frequently-surfaced memory immortal under pruning. Negative feedback
 | `OPENCODE_MEMORY_RERANK_CACHE_MS` | 60000 | Per-query rerank cache lifetime. |
 | `OPENCODE_MEMORY_CORE_SLOT` | 3 | Core-tier entries always injected beyond relevance matches. |
 | `OPENCODE_MEMORY_SURFACE_REFRESH_MS` | 900000 | Min interval between two exposure-counter updates for the same entry. |
+| `OPENCODE_MEMORY_AUTO` | off | `1` enables DREAM auto-consolidation after session idle. Off by default: automatic consolidation produces many process-journal entries (`category=status` progress snapshots) that are rarely useful for future sessions and crowd out relevant retrievals. |
 | `OPENCODE_MEMORY_GC_CHILD_AGE_MS` | 600000 | Min age of an orphan child session before auto-removal. |
 | `OPENCODE_MEMORY_INPROGRESS_TIMEOUT_MS` | 600000 | Expiry of the `inProgress` marker (crash recovery). |
+
+### `category=status` scope downgrade
+
+Facts written with `category=status` (progress snapshots, process journals) are
+force-downgraded to project scope: even if the caller passes `scope: "global"`,
+the plugin rewrites it to `"project"`. Process state is inherently tied to a
+specific codebase and should never be retrieved in unrelated projects.
+
 
 ## Retrieval semantics (v1.6)
 
@@ -181,7 +192,7 @@ Matching rules, enforced in `src/core.ts` and covered by regression tests:
   match never enter the injected block; the core slot stays contractual.
 - Every surfacing decision is explainable: `retrieve()` returns per-keyword
   provenance (`keyword:kind via query-term`), and
-  `bun run bench --explain-negatives` dumps it machine-readably.
+  `npx tsx bench/run.ts --explain-negatives` dumps it machine-readably.
 
 ## Retrieval benchmark
 
@@ -263,29 +274,57 @@ Two limitations remain, by architecture rather than by omission:
 
 ## DREAM containment
 
-Consolidation, semantic dedup and semantic rerank run in headless child
-sessions that process untrusted conversation text. Those sessions are created
-with a single wildcard tool denial (`tools: { "*": false }`), which — verified
-against the OpenCode server source (v1.18.0 through v1.18.20) — removes ALL
-tools from the model-visible toolset: shell execution, file editing, network
-fetch, MCP tools, subagents, memory tools, and tools contributed by any other
-plugin. The child receives only the textual prompt and returns text; it cannot
-execute side effects. Crash recovery (inProgress markers), orphan GC and
-at-least-once consolidation semantics are unaffected.
+Consolidation, semantic dedup and semantic rerank all use
+`ctx.generate.text()` — a self-contained LLM call with zero tools, zero
+conversation history, and no persistent session. No child sessions are created,
+so there is no orphan cleanup requirement. Crash recovery (inProgress markers
+and two-phase state commit) preserves at-least-once consolidation semantics
+without duplicates.
+
+## Upstream & v2 port
+
+This repository is a fork of [cioffiAI/opencode-memory](https://github.com/cioffiAI/opencode-memory)
+(releases up to v1.6.0), ported to the OpenCode v2 plugin API and published
+separately. Both projects are MIT-licensed. Changes from upstream:
+
+- **Plugin API ported to `@opencode/plugin` 2.0.18**: the `satisfies Plugin`
+  typed default export uses the v2 `ctx.*` service surface exclusively:
+  `ctx.generate.text` for headless LLM calls (DREAM consolidation, rerank,
+  dedup), `ctx.session.hook("context")` for system-prompt memory injection,
+  `ctx.tool.transform` for tool registration, `ctx.event.subscribe` for
+  session-idle detection, and `ctx.command.transform` for the `/memory`
+  command.
+- **No child sessions**: v1 created headless child sessions for DREAM (with a
+  `promptAsync` + poll loop, then `session.delete` to clean up). v2 uses
+  `ctx.generate.text` — a pure LLM call with zero tools, zero history, and no
+  persistent session. This removes the dependency on `session.list`,
+  `session.delete`, and `SESSION_TOOLS_DENY_ALL` that existed in v1.
+- **Sweep/GC is a no-op**: v2 plugin context has no `session.list` or
+  `session.delete`; idle-driven consolidation still fires on `session.idle`
+  and terminal-execution events.
+- **DREAM auto-consolidation is off by default** (`OPENCODE_MEMORY_AUTO`; see
+  Configuration).
+- **`category=status` force-downgraded to project scope**.
+- **Package name changed** from `@cioffi_ai/opencode-memory` to `opencode-memory`,
+  version 2.0.0. Entrypoint is `index.ts` (TypeScript source, loaded directly
+  by OpenCode's plugin loader). `bun.lock` removed; `package-lock.json` added.
+- **Storage format** (`store.json` / `state.json` / `SUMMARY.md`) is identical to
+  upstream v1.6.0.
 
 ## Roadmap
 
-- **2.0**: shared / agent-scoped memory, graph memory with entity
+- **2.1**: shared / agent-scoped memory, graph memory with entity
   relationships, encrypted multi-device sync, import/export.
 
 ## Development
 
 ```bash
-bun install
-bun run check           # typecheck + tests + build
-bun run verify:package  # build + pack + isolated install + tool assertion
-bun run bench           # retrieval benchmark
-npm pack --dry-run
+npm install
+npm run typecheck                    # tsc --noEmit
+npm test                             # bun test (unit + integration)
+npm run bench                        # retrieval benchmark
+npm run bench -- --explain-negatives # debug retrieval decisions
+npm pack --dry-run                   # what would be published
 ```
 
 ## License

@@ -1,36 +1,31 @@
 import { describe, expect, test } from "bun:test"
-import { SESSION_TOOLS_DENY_ALL } from "../src/config.ts"
 
-// Contract check for the DREAM containment configuration.
+// Contract check for headless LLM calls after the v2 port.
 //
-// Verified against the OpenCode server source (v1.18.0 … v1.18.20):
-//   - packages/opencode/src/session/prompt.ts converts each entry of the
-//     promptAsync `tools` body into a session permission rule
-//     { permission: <key>, action: enabled ? "allow" : "deny", pattern: "*" }.
-//   - packages/opencode/src/session/llm/request.ts (resolveTools) removes a
-//     tool from the model-visible toolset when the LAST matching permission
-//     rule is a deny with pattern "*", and Permission.evaluate uses glob
-//     matching where the pattern "*" matches every tool id.
-//
-// Therefore { "*": false } denies ALL tools (built-in, plugin-registered and
-// MCP) in the headless child session — a true allow-none default. Enumerating
-// individual tool names instead would silently re-enable any tool that is not
-// listed (including tools added by future OpenCode versions or other
-// plugins), so the deny-all shape itself is part of the contract.
+// v1 ran DREAM consolidation and semantic reranking in a headless **child
+// session** and had to deny every tool with `{ "*": false }` on promptAsync.
+// v2 uses `ctx.generate.text` instead: a bare prompt/response call with no
+// session, no history and no tool surface at all. Containment is therefore
+// structural — there is nothing to configure, so the regression guard is that
+// the child-session plumbing never comes back.
 
-describe("DREAM / rerank child-session tool containment", () => {
-  test("uses a single wildcard deny (allow-none), never a per-tool enumeration", () => {
-    expect(SESSION_TOOLS_DENY_ALL).toEqual({ "*": false })
-    expect(Object.keys(SESSION_TOOLS_DENY_ALL)).toHaveLength(1)
+const SOURCES = ["../src/rerank.ts", "../src/index.ts"]
+
+describe("headless LLM calls have no tool surface (v2 generate.text)", () => {
+  test("no child-session plumbing in the consolidation or rerank paths", async () => {
+    for (const path of SOURCES) {
+      const text = await Bun.file(new URL(path, import.meta.url)).text()
+      expect(text).not.toContain("promptAsync")
+      expect(text).not.toContain("enableTools")
+      expect(text).not.toContain("session.create")
+    }
   })
 
-  test("the denied key is exactly the wildcard matched by Permission.disabled()", () => {
-    // Mirrors Wildcard.match(toolId, "*") === true for every tool id.
-    const wildcard = "*"
-    const matchesEverything = new RegExp("^" + wildcard.replace(/\*/g, ".*") + "$").test("bash")
-      && new RegExp("^" + wildcard.replace(/\*/g, ".*") + "$").test("memory_read")
-      && new RegExp("^" + wildcard.replace(/\*/g, ".*") + "$").test("mcp_some-server_some-tool")
-    expect(matchesEverything).toBe(true)
-    expect(SESSION_TOOLS_DENY_ALL[wildcard]).toBe(false)
+  test("generate.text is called with a prompt and never with a tools payload", async () => {
+    const index = await Bun.file(new URL("../src/index.ts", import.meta.url)).text()
+    const calls = index.match(/generate\.text\(\{[\s\S]*?\}\)/g) ?? []
+    expect(calls.length).toBeGreaterThan(0)
+    for (const call of calls) expect(call).toContain("prompt")
+    for (const call of calls) expect(call).not.toContain("tools")
   })
 })

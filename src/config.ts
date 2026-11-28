@@ -7,6 +7,10 @@ export const RERANK_TITLE = "memory-surfacing"
 
 export const CONFIG = {
   off: process.env.OPENCODE_MEMORY_OFF === "1",
+  // 自动记忆(DREAM:session 空闲后自动合并出新记忆)默认关闭。
+  // 自动写记忆会大量产出"过程流水账"(status/进度快照),对未来会话没有指导价值,
+  // 还挤占检索名额。需要时显式设 OPENCODE_MEMORY_AUTO=1 打开。
+  auto: process.env.OPENCODE_MEMORY_AUTO === "1",
   debug: process.env.OPENCODE_MEMORY_DEBUG === "1",
   delayMs: Number(process.env.OPENCODE_MEMORY_DELAY_MS ?? 90000),
   maxEntries: Number(process.env.OPENCODE_MEMORY_MAX_ENTRIES ?? 400),
